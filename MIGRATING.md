@@ -1,5 +1,13 @@
 # Migrating
 
+## to 3.0.0
+
+* Node.js 18.5 or newer is required.
+* All errors are `Error` objects. Until now some of them were strings, for example `'Wrong data'`. Use `err.message` to get the text.
+* Writing returns an error if the heat pump rejects the parameter or if the value isn't a number. Until now this was reported as `write ok`.
+* A read or write returns an error after 10 seconds without any response. Change this with the option `timeout`.
+* Some texts were corrected: `AbtauenAbtauen (Kreisumkehr)` is now `Abtauen (Kreisumkehr)`, `AbtauenLuftabtauen` is `Luftabtauen`, `AbtauenAbtauen` is `Abtauen`, `Lauftabtau (nur LW-Geraete)` is `Luftabtau (nur LW-Geraete)`, and empty entries of the error list are `Kein Fehler`.
+
 ## to 2.0.0
 
 Minimalistic breaking changes. Only the parameter name "returnTempHyst" has changed to "returnTemperatureHysteresis". And "hotWaterTemperatureHysterese" changed to "hotWaterTemperatureHysteresis".

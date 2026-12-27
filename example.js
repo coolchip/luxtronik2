@@ -1,6 +1,12 @@
+'use strict';
+
+const fs = require('fs');
+
 const luxtronik = require('./luxtronik');
 
-const pump = luxtronik.createConnection('127.0.0.1', 8888);
+// Usage: node example.js <ip address of your heat pump> [port]
+const [host = '127.0.0.1', port = 8888] = process.argv.slice(2);
+const pump = luxtronik.createConnection(host, port);
 
 pump.read(function (err, data) {
     if (err) {
@@ -9,23 +15,15 @@ pump.read(function (err, data) {
     console.log(data);
     console.log(data.values.errors);
 
-    require('fs').writeFileSync('data.json', JSON.stringify(data, null, 4));
+    fs.writeFileSync('data.json', JSON.stringify(data, null, 4));
 });
+
 /*
-pump.write('heating_target_temperature', 0, function (err, data) {
-    if (!err) {
-        console.log(data);
-    }
-});
 pump.write('warmwater_target_temperature', 60);
 pump.write('heating_operation_mode', 0, function (err, data) {
-    if (!err) {
-        console.log(data);
+    if (err) {
+        return console.log(err);
     }
-});
-pump.write('warmwater_operation_mode', 0, function (err, data) {
-    if (!err) {
-        console.log(data);
-    }
+    console.log(data);
 });
 */
