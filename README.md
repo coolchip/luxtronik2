@@ -2,8 +2,7 @@
 
 Luxtronik2 reads and controls heat pumps based on the Luxtronik 2.0 control unit with **Node.js**.
 
-This work based on the fantastic [FHEM module 'LUXTRONIK2'](https://wiki.fhem.de/wiki/Luxtronik_2.0), the very usefull [openHAB binding 'Novelan Luxtronic heat pump'](
-https://github.com/openhab/openhab1-addons/wiki/Novelan-Luxtronic-heat-pump-binding), the extensively [cbrandlehner/homebridge-luxtronik2](https://github.com/cbrandlehner/homebridge-luxtronik2) and a little bit research of my own. Hope you will like it.
+This work is based on the fantastic [FHEM module 'LUXTRONIK2'](https://wiki.fhem.de/wiki/Luxtronik_2.0), the very useful [openHAB binding 'Novelan Luxtronic heat pump'](https://github.com/openhab/openhab1-addons/wiki/Novelan-Luxtronic-heat-pump-binding), the extensive [cbrandlehner/homebridge-luxtronik2](https://github.com/cbrandlehner/homebridge-luxtronik2) and a little bit research of my own. Hope you will like it.
 
 **Supports the following heat pumps**
 
@@ -13,7 +12,7 @@ https://github.com/openhab/openhab1-addons/wiki/Novelan-Luxtronic-heat-pump-bind
 * Elco
 * Buderus (Logamatic HMC20, HMC20 Z)
 * Nibe (AP-AW10)
-* Wolf Heiztechnik (BWL/BWS) 
+* Wolf Heiztechnik (BWL/BWS)
 * CTA (Aeroheat AH CI 1-16iL)
 
 ## Status
@@ -21,61 +20,51 @@ https://github.com/openhab/openhab1-addons/wiki/Novelan-Luxtronic-heat-pump-bind
 | Category         | Status                                                                                                                    |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Version          | [![npm version](https://badge.fury.io/js/luxtronik2.svg)](https://badge.fury.io/js/luxtronik2)                            |
-| License          | [![npm](https://img.shields.io/npm/l/express.svg)](https://www.npmjs.com/package/luxtronik2)                              |
+| License          | [![npm](https://img.shields.io/npm/l/luxtronik2.svg)](https://www.npmjs.com/package/luxtronik2)                           |
+
 ## Installation
 
 ```shell
 npm install luxtronik2
 ```
 
+Node.js 18.5 or newer is required.
+
 ## How to use
 
-Connect your unit via lan and configure the ip parameters at your unit. The port number of your unit is 8888 by default.
-Clone this code via git or simply via npm. You will get a package named luxtronik. You can require this at your code to
-read and write to your heat pump.
+Connect your heat pump via LAN and configure its IP address at the control unit. The port is 8888 by default.
 
-## Examples
+### Read
 
 ```javascript
 const luxtronik = require('luxtronik2');
 
-const hostIp = '127.0.0.1';  // <- Enter your Luxtronik IP here
+const hostIp = '127.0.0.1'; // <- Enter the IP address of your heat pump here
 const pump = luxtronik.createConnection(hostIp, 8888);
 
-// read all readable data
 pump.read(function (err, data) {
     if (err) {
-        return console.log(err);
+        return console.log(err.message);
     }
-    console.log(data);
-    console.log(data.values.errors);
+    console.log(data.values); // measured values and states
+    console.log(data.parameters); // settings
+    console.log(data.values.errors); // latest errors
 });
+```
 
-// set heating target temperature to 0 °C
-pump.write('heating_target_temperature', 0);
+If something goes wrong, the first argument of the callback is an `Error` object and there is no data.
 
-// set warm water target temperature to 60 °C and use callback
-pump.write('warmwater_target_temperature', 60, function (err, res) {
+`pump.readRaw()` returns the numbers of the heat pump without any conversion. `values` and `parameters` are JSON strings,
+the index is the number of the value or parameter:
+
+```javascript
+pump.readRaw(function (err, data) {
     if (err) {
-        return console.log(err);
+        return console.log(err.message);
     }
-    console.log(res);
+    const parameters = JSON.parse(data.parameters);
+    console.log(parameters[105] / 10); // hot water target temperature in °C
 });
-
-// set heating operation mode to 'Auto'
-pump.write('heating_operation_mode', 0);
-
-// set warm water operation mode to 'Auto'
-pump.write('warmwater_operation_mode', 0);
-
-// set heating target temperature and use callback
-pump.write('heating_target_temperature', 0, function (err, res) {
-    if (err) {
-        return console.log(err);
-    }
-    console.log(res);
-});
-
 ```
 
 ### Options
@@ -104,13 +93,82 @@ of the author doesn't offer them, they are based on the reports of other users a
 
 ### Write
 
-All names for `pump.write()` are listed in `luxtronik.writableParameters`. Every other parameter can be written by its
-number with `pump.writeRaw()`. The numbers are the same as in the web portal of the heat pump. You find a list
-[here](https://github.com/Bouni/python-luxtronik/blob/main/luxtronik/definitions/parameters.py).
+```javascript
+// set the hot water target temperature to 48 °C
+pump.write('temperature_hot_water_target', 48, function (err, res) {
+    if (err) {
+        return console.log(err.message);
+    }
+    console.log(res); // { msg: 'write ok', echo: 105 }
+});
+
+// set the heating operation mode to 'Automatic', the callback is optional
+pump.write('heating_operation_mode', 0);
+```
+
+**Attention:** The heat pump stores every written value permanently. So only write a value when it has changed, not
+cyclically.
+
+The following names are available, also as array `luxtronik.writableParameters`. Values outside of the given range are
+**set to the nearest limit** without an error. If there is no range, only the type of the value is checked. Unknown
+operation modes and values which aren't numbers return an error. Some parameters have a different name in the result of
+`read()`.
+
+| Name for `write()`                            | No. | Value                                                                     | Name in `data.parameters`                 |
+| --------------------------------------------- | --- | ------------------------------------------------------------------------- | ----------------------------------------- |
+| `heating_target_temperature`                  | 1   | -10...10 °C, offset to the heating curve                                  | `heating_temperature`                     |
+| `warmwater_target_temperature`                | 2   | 30...65 °C, see [below](#hot-water-target-temperature)                    | `warmwater_temperature`                   |
+| `heating_operation_mode`                      | 3   | operation mode 0...4                                                      | same                                      |
+| `warmwater_operation_mode`                    | 4   | operation mode 0...4                                                      | same                                      |
+| `heating_curve_end_point`                     | 11  | 20...70 °C                                                                | same                                      |
+| `heating_curve_parallel_offset`               | 12  | 5...35 °C                                                                 | same                                      |
+| `deltaHeatingReduction`                       | 13  | -15...10 °C                                                               | same                                      |
+| `mk1_curve_end_point`                         | 14  | 20...70 °C                                                                | same                                      |
+| `mk1_curve_parallel_offset`                   | 15  | 5...35 °C                                                                 | same                                      |
+| `deltaMk1Reduction`                           | 16  | -15...10 °C                                                               | same                                      |
+| `thermal_desinfection_on_monday`              | 20  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_tuesday`             | 21  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_wednesday`           | 22  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_thursday`            | 23  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_friday`              | 24  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_saturday`            | 25  | switch                                                                    | same                                      |
+| `thermal_desinfection_on_sunday`              | 26  | switch                                                                    | same                                      |
+| `thermal_desinfection_continuous_operation`   | 27  | switch                                                                    | same                                      |
+| `hotwater_temperature_hysteresis`             | 74  | K                                                                         | `hotWaterTemperatureHysteresis`           |
+| `return_temperature_hysteresis`               | 88  | K                                                                         | `returnTemperatureHysteresis`             |
+| `temperature_ZWE_possible`                    | 90  | -20...20 °C, second heat generator allowed below this outside temperature | same                                      |
+| `heating_temperature_outside_2nd_compressor`  | 95  | -20...30 °C                                                               | `heatingTemperatureOutside2ndCompressor`  |
+| `hotwater_temperature_forerun_2nd_compressor` | 96  | 10...70 °C                                                                | `hotwaterTemperatureForerun2ndCompressor` |
+| `temperature_hot_water_target`                | 105 | °C, see [below](#hot-water-target-temperature)                            | same                                      |
+| `cooling_operation_mode`                      | 108 | switch                                                                    | same                                      |
+| `cooling_release_temp`                        | 110 | °C                                                                        | `cooling_release_temperature`             |
+| `cooling_inlet_temp`                          | 132 | °C                                                                        | same                                      |
+| `mk2_curve_end_point`                         | 141 | 20...70 °C                                                                | same                                      |
+| `mk2_curve_parallel_offset`                   | 142 | 5...35 °C                                                                 | same                                      |
+| `deltaMk2Reduction`                           | 143 | -15...10 °C                                                               | same                                      |
+| `temperature_supply_limit`                    | 149 | 35...75 °C                                                                | same                                      |
+| `runDeaerate`                                 | 158 | switch, see [below](#deaerate)                                            | same                                      |
+| `hotWaterCircPumpDeaerate`                    | 684 | switch                                                                    | same                                      |
+| `solarPumpDeaerate`                           | 688 | switch                                                                    | same                                      |
+| `mk3_curve_end_point`                         | 774 | 20...70 °C                                                                | same                                      |
+| `mk3_curve_parallel_offset`                   | 775 | 5...35 °C                                                                 | same                                      |
+| `deltaMk3Reduction`                           | 776 | -15...10 °C                                                               | same                                      |
+| `cooling_start`                               | 850 | hours above the release temperature                                       | `cooling_start_after_hours`               |
+| `cooling_stop`                                | 851 | hours below the release temperature                                       | `cooling_stop_after_hours`                |
+| `heating_system_circ_pump_voltage_nominal`    | 867 | V                                                                         | same                                      |
+| `heating_system_circ_pump_voltage_minimal`    | 868 | V                                                                         | same                                      |
+
+Operation modes: 0 = automatic, 1 = auxiliary heating, 2 = party, 3 = holidays, 4 = off. Switches: 0 = off, 1 = on, `true`
+and `false` are possible too.
+
+### Write any parameter
+
+Every other parameter can be written by its number with `pump.writeRaw()`. The numbers are the same as in the web portal
+of the heat pump. You find a list [here](https://github.com/Bouni/python-luxtronik/blob/main/luxtronik/definitions/parameters.py).
 
 **Attention:** Raw values are sent without any check or conversion, and the heat pump accepts nearly everything. Temperatures
-have to be multiplied by 10, times are seconds since midnight. The heat pump stores every written value permanently. So
-only write a value when it has changed, not cyclically.
+have to be multiplied by 10, times are seconds since midnight. Number and value have to be of type `number`, strings are
+rejected.
 
 ```javascript
 // Circulation pump, timer table "week": turn on at 09:00...
@@ -133,9 +191,10 @@ There are two parameters. `temperature_hot_water_target` is the value you set at
 `warmwater_target_temperature` is the value the control unit is working with. It may be lowered automatically, if the
 heat pump can't reach the desired one.
 
-### Ability to plug in to processing data
+### Add your own values
 
-It is possible to plug in to data processing by passing third option into `createConnection` function (or Luxtronik constructor). See the example below:
+You can add your own values with the options `onProcessValues` and `onProcessParameters` of `createConnection()`. The functions get
+the raw numbers of the heat pump. They can't replace regular values with the same name. See the example below:
 
 ```javascript
 const pump = luxtronik.createConnection('192.168.0.190', 8889, {
@@ -176,7 +235,6 @@ Output:
 [
   // ...errors will go here
 ]
-
 ```
 
 ### Estimate the power consumption
@@ -198,27 +256,23 @@ const pump = luxtronik.createConnection('192.168.0.190', 8889, {
 });
 ```
 
-### read/set runDearate
+### Deaerate
 
-Note: you need to set "runDearate" directly after you set the related pump, otherwise the Lux will not start the pump!
-
-Example code:
+You have to set `runDeaerate` directly after you set the related pump, otherwise the heat pump doesn't start it:
 
 ```javascript
-const value= 1;
+const value = 1;
 pump.write('solarPumpDeaerate', value, function (err, data) {
     if (err) {
         return console.log(err);
     }
     console.log(data);
-    console.log("done");
 
     pump.write('runDeaerate', value, function (err, data) {
         if (err) {
             return console.log(err);
         }
         console.log(data);
-        console.log("done");
     });
 });
 ```
