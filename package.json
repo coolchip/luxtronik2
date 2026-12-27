@@ -1,26 +1,34 @@
 {
   "name": "luxtronik2",
-  "version": "2.7.2",
-  "description": "Reads and controls heat pumps based on the Luxtronik 2.0 contol unit. Supports for example AlphaInnotec and Siemens Novelan (WRP NET).",
+  "version": "3.0.0",
+  "description": "Reads and controls heat pumps based on the Luxtronik 2.0 control unit. Supports for example AlphaInnotec and Siemens Novelan (WPR NET).",
   "main": "luxtronik.js",
+  "files": [
+    "client.js",
+    "luxtronik.js",
+    "types.js",
+    "utils.js",
+    "example.js",
+    "CHANGELOG.md",
+    "MIGRATING.md"
+  ],
+  "engines": {
+    "node": ">=18.5"
+  },
   "dependencies": {
-    "humanize-duration": "^3.31.0",
-    "net": "^1.0.2"
+    "humanize-duration": "^3.36.1"
   },
   "devDependencies": {
-    "assertthat": "^6.5.2",
-    "eslint": "^8.57.0",
-    "eslint-config-standard": "^17.1.0",
-    "eslint-plugin-import": "^2.29.1",
-    "eslint-plugin-node": "^11.1.0",
-    "eslint-plugin-promise": "^6.1.1",
-    "mitm": "^1.7.2",
-    "mocha": "^10.3.0"
+    "@eslint/js": "^10.0.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.0.0",
+    "prettier": "^3.10.3"
   },
   "scripts": {
     "start": "node example.js",
-    "test": "npx mocha",
-    "lint": "npx eslint ."
+    "test": "node --test test/*.test.js",
+    "lint": "eslint . && prettier --check \"**/*.js\"",
+    "format": "prettier --write \"**/*.js\""
   },
   "repository": {
     "type": "git",

@@ -41,3 +41,6 @@ jspm_packages
 
 # IntelliJ
 *.iml
+
+# Output of example.js
+data.json

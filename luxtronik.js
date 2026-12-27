@@ -5,29 +5,48 @@
 
 'use strict';
 
-const net = require('net');
-
+const client = require('./client');
 const utils = require('./utils');
 const types = require('./types');
+
+const DEFAULT_PORT = 8888;
+const DEFAULT_TIMEOUT = 10000;
+const DEFAULT_LANGUAGE = 'de';
 
 function Luxtronik(host, port, options) {
     if (!(this instanceof Luxtronik)) {
         return new Luxtronik(host, port, options);
     }
 
-    if (typeof port === 'undefined') {
-        this._port = 8888;
-    } else {
-        this._port = port;
+    this.options = options || {};
+    this._target = {
+        host,
+        port: port === undefined || port === '' ? DEFAULT_PORT : port,
+        timeout: this.options.timeout || DEFAULT_TIMEOUT,
+    };
+
+    const language = this.options.language || DEFAULT_LANGUAGE;
+    this._texts = utils.lookup(types.languages, language);
+    if (this._texts === undefined) {
+        throw new Error('Unsupported language: ' + language);
     }
-    this._host = host;
-    this.receivy = {};
-    this.options = options;
+
+    // The heat pump is accessed by one job after the other
+    this._lastJob = Promise.resolve();
+    this._waitingRead = null;
 }
 
-function processValues(heatpumpValues, heatpumpVisibility) {
+// Newer firmwares send more data. Returns 'no', if the entry isn't available at this heat pump.
+function available(data, index, convert) {
+    return index < data.length ? convert(data[index]) : 'no';
+}
+
+const identity = (value) => value;
+const tenth = (value) => value / 10;
+
+function processValues(heatpumpValues, heatpumpVisibility, texts) {
     let additionalValues = {};
-    if (this.options && typeof this.options.onProcessValues === 'function') {
+    if (typeof this.options.onProcessValues === 'function') {
         additionalValues = this.options.onProcessValues(heatpumpValues, heatpumpVisibility);
     }
 
@@ -101,8 +120,10 @@ function processValues(heatpumpValues, heatpumpVisibility) {
 
         hours_compressor1: Math.round(heatpumpValues[56] / 3600),
         starts_compressor1: heatpumpValues[57],
+        minutes_per_start_compressor1: utils.averageMinutes(heatpumpValues[56], heatpumpValues[57]), // Laufzeit Ø VD1
         hours_compressor2: Math.round(heatpumpValues[58] / 3600),
         starts_compressor2: heatpumpValues[59],
+        minutes_per_start_compressor2: utils.averageMinutes(heatpumpValues[58], heatpumpValues[59]), // Laufzeit Ø VD2
         hours_2nd_heat_source1: heatpumpVisibility[84] === 1 ? Math.round(heatpumpValues[60] / 3600) : 'no', // #32
         hours_2nd_heat_source2: heatpumpVisibility[85] === 1 ? Math.round(heatpumpValues[61] / 3600) : 'no', // #38
         hours_2nd_heat_source3: heatpumpVisibility[86] === 1 ? Math.round(heatpumpValues[62] / 3600) : 'no', // #39
@@ -123,7 +144,7 @@ function processValues(heatpumpValues, heatpumpVisibility) {
         Time_LGS_akt: heatpumpValues[76],
         Time_SBW_akt: heatpumpValues[77],
 
-        typeHeatpump: utils.createHeatPumptTypeString(heatpumpValues[78]), // #31
+        typeHeatpump: utils.createHeatPumpTypeString(heatpumpValues[78]), // #31
         bivalentLevel: heatpumpValues[79], // #43
 
         WP_BZ_akt: heatpumpValues[80],
@@ -135,11 +156,11 @@ function processValues(heatpumpValues, heatpumpVisibility) {
         Add_Broadcast: utils.int2ipAddress(heatpumpValues[93]),
         Add_StdGateway: utils.int2ipAddress(heatpumpValues[94]),
 
-        errors: utils.createErrorCodeList(heatpumpValues.slice(95, 100), heatpumpValues.slice(100, 105)), // #42 Time of first error
+        errors: utils.createErrorCodeList(heatpumpValues.slice(95, 100), heatpumpValues.slice(100, 105), texts), // #42 Time of first error
 
         error_count: heatpumpValues[105],
 
-        switch_off: utils.createOutageCodeList(heatpumpValues.slice(111, 116), heatpumpValues.slice(106, 111)),
+        switch_off: utils.createOutageCodeList(heatpumpValues.slice(111, 116), heatpumpValues.slice(106, 111), texts),
 
         Comfort_exists: heatpumpValues[116],
 
@@ -147,15 +168,15 @@ function processValues(heatpumpValues, heatpumpVisibility) {
         heatpump_state2: heatpumpValues[118], // #40
         heatpump_state3: heatpumpValues[119],
         heatpump_duration: heatpumpValues[120], // #41
-        heatpump_state_string: utils.createStateString(heatpumpValues),
-        heatpump_extendet_state_string: utils.createExtendedStateString(heatpumpValues),
+        heatpump_state_string: utils.createStateString(heatpumpValues, texts),
+        heatpump_extendet_state_string: utils.createExtendedStateString(heatpumpValues, texts),
 
         ahp_Stufe: heatpumpValues[121],
         ahp_Temp: heatpumpValues[122],
         ahp_Zeit: heatpumpValues[123],
 
         opStateHotWater: heatpumpValues[124], // #8
-        opStateHotWaterString: utils.createHotWaterStateString(heatpumpValues),
+        opStateHotWaterString: utils.createHotWaterStateString(heatpumpValues, texts),
         opStateHeating: heatpumpValues[125], // #46
         opStateMixer1: heatpumpValues[126],
         opStateMixer2: heatpumpValues[127],
@@ -222,12 +243,18 @@ function processValues(heatpumpValues, heatpumpVisibility) {
         LIN_HD: heatpumpValues[180],
         LIN_ND: heatpumpValues[181],
         LIN_VDH_out: heatpumpValues[182],
+
+        // Only available with newer firmwares
+        compressor_frequency: available(heatpumpValues, 231, identity), // Verdichterfrequenz, unit: Hz
+        compressor_frequency_target: available(heatpumpValues, 236, identity), // unit: Hz
+        thermal_power: available(heatpumpValues, 257, identity), // Heizleistung Ist, unit: W
+        electrical_power: available(heatpumpValues, 268, identity), // Leistungsaufnahme, unit: W
     };
 }
 
-function processParameters(heatpumpParameters, heatpumpVisibility) {
+function processParameters(heatpumpParameters, heatpumpVisibility, texts) {
     let additionalParameters = {};
-    if (this.options && typeof this.options.onProcessParameters === 'function') {
+    if (typeof this.options.onProcessParameters === 'function') {
         additionalParameters = this.options.onProcessParameters(heatpumpParameters, heatpumpVisibility);
     }
 
@@ -238,8 +265,8 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
         heating_operation_mode: heatpumpParameters[3], // #10
         warmwater_operation_mode: heatpumpParameters[4], // #7
 
-        heating_operation_mode_string: utils.createOperationStateString(heatpumpParameters[3]),
-        warmwater_operation_mode_string: utils.createOperationStateString(heatpumpParameters[4]),
+        heating_operation_mode_string: utils.createOperationStateString(heatpumpParameters[3], texts),
+        warmwater_operation_mode_string: utils.createOperationStateString(heatpumpParameters[4], texts),
 
         heating_curve_end_point: heatpumpVisibility[207] === 1 ? heatpumpParameters[11] / 10 : 'no', // #69
         heating_curve_parallel_offset: heatpumpVisibility[207] === 1 ? heatpumpParameters[12] / 10 : 'no', // #70
@@ -248,6 +275,14 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
         mk1_curve_end_point: heatpumpVisibility[207] === 1 ? heatpumpParameters[14] / 10 : 'no', // #69
         mk1_curve_parallel_offset: heatpumpVisibility[207] === 1 ? heatpumpParameters[15] / 10 : 'no', // #70
         deltaMk1Reduction: heatpumpParameters[16] / 10, // #47
+
+        mk2_curve_end_point: heatpumpParameters[141] / 10,
+        mk2_curve_parallel_offset: heatpumpParameters[142] / 10,
+        deltaMk2Reduction: heatpumpParameters[143] / 10,
+
+        mk3_curve_end_point: heatpumpParameters[774] / 10,
+        mk3_curve_parallel_offset: heatpumpParameters[775] / 10,
+        deltaMk3Reduction: heatpumpParameters[776] / 10,
 
         heatSourcedefrostAirThreshold: heatpumpVisibility[97] === 1 ? heatpumpParameters[44] / 10 : 'no', // #71
 
@@ -310,7 +345,7 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
         // Activated timer table for heating operation.
         // Possible values: 0=week (monday-sunday), 1=5+2 (monday-friday), 2=days (mo, tue, ...)
         heatingOperationTimerTableSelected: heatpumpParameters[222],
-        heatingOperationTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[222]), // string representation
+        heatingOperationTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[222], texts), // string representation
         // heating operation table 0: week
         heatingOperationTimerTableWeek: utils.createTimerTable(heatpumpParameters, 223, 3), // 223..528
         // heating operation table 1: 5+2
@@ -328,7 +363,7 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
         // Activated timer table for hot water operation.
         // Possible values: 0=week (monday-sunday), 1=5+2 (monday-friday), 2=days (mo, tue, ...)
         hotWaterOperationTimerTableSelected: heatpumpParameters[405],
-        hotWaterOperationTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[405]), // string representation
+        hotWaterOperationTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[405], texts), // string representation
 
         // Important: hot water operation table specifies operation in inverse logic. Therefore swap the on/off times.
         // hot water operation table 0: week.
@@ -348,7 +383,7 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
         // Activated timer table for hot water circulation pump.
         // Possible values: 0=week (monday-sunday), 1=5+2 (monday-friday), 2=days (mo, tue, ...)
         hotWaterCircPumpTimerTableSelected: heatpumpParameters[506],
-        hotWaterCircPumpTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[506]), // string representation
+        hotWaterCircPumpTimerTableSelectedString: utils.createTimerTableTypeString(heatpumpParameters[506], texts), // string representation
         // hot water circulation pump table 0: week
         hotWaterCircPumpTimerTableWeek: utils.createTimerTable(heatpumpParameters, 507, 5), // 507..516
         // hot water circulation pump table 1: 5+2
@@ -378,408 +413,177 @@ function processParameters(heatpumpParameters, heatpumpVisibility) {
     };
 }
 
-Luxtronik.prototype._processData = function () {
-    // break if one of the data packages is missing or has no payload
-    const requiredDataFields = ['3003', '3004', '3005'];
-    for (const element of requiredDataFields) {
-        if (!Object.prototype.hasOwnProperty.call(this.receivy, element)) {
-            return this.receivy.callback(new Error('Missing element at luxtronik response to ' + element));
-        }
-        if (!Object.prototype.hasOwnProperty.call(this.receivy[element], 'payload')) {
-            return this.receivy.callback(new Error('Missing payload for element at luxtronik response to ' + element));
-        }
-    }
+function onOff(value) {
+    return value === 'no' ? 'no' : value ? 'on' : 'off';
+}
 
-    const heatpumpParameters = utils.toInt32ArrayReadBE(this.receivy['3003'].payload);
-    const heatpumpValues = utils.toInt32ArrayReadBE(this.receivy['3004'].payload);
-    const heatpumpVisibility = this.receivy['3005'].payload;
+Luxtronik.prototype._processData = function (data, duration, rawdata) {
+    const heatpumpParameters = utils.toInt32ArrayReadBE(data.parameters);
+    const heatpumpValues = utils.toInt32ArrayReadBE(data.values);
+    const heatpumpVisibility = data.visibilities;
 
-    if (typeof heatpumpParameters === 'undefined' || typeof heatpumpValues === 'undefined' || typeof heatpumpVisibility === 'undefined') {
-        return this.receivy.callback(new Error('Unexpected Data'));
-    }
-    if (this.receivy.rawdata) {
-        return this.receivy.callback(null, {
+    if (rawdata) {
+        return {
             values: '[' + heatpumpValues + ']',
             parameters: '[' + heatpumpParameters + ']',
-        });
+        };
     }
 
-    const values = processValues.call(this, heatpumpValues, heatpumpVisibility);
-    const parameters = processParameters.call(this, heatpumpParameters, heatpumpVisibility);
-    const additional = {
-        reading_calculated_time_ms: this.receivy.readingEndTime - this.receivy.readingStartTime,
-    };
+    const values = processValues.call(this, heatpumpValues, heatpumpVisibility, this._texts);
+    const parameters = processParameters.call(this, heatpumpParameters, heatpumpVisibility, this._texts);
+
+    // Consumed energy (Eingesetzte Energie), unit: kWh. Only available with newer firmwares.
+    // These counters are values, but the heat pump offers them as parameters.
+    values.electricalenergy_heating = available(heatpumpParameters, 1136, tenth);
+    values.electricalenergy_warmwater = available(heatpumpParameters, 1137, tenth);
+    values.electricalenergy_cooling = available(heatpumpParameters, 1139, tenth);
 
     // flow rate
     values.flowRate = heatpumpParameters[870] !== 0 ? heatpumpValues[155] : 'no'; // #19
 
     // skips inconsistent flow rates (known problem of the used flow measurement devices)
-    if (values.flowRate !== 'no' && values.heatingSystemCircPump === 'on') {
-        if (values.flowRate === 0) {
-            values.flowRate = 'inconsistent';
-        }
+    if (values.flowRate === 0 && values.heatingSystemCircPump === 'on') {
+        values.flowRate = 'inconsistent';
     }
 
-    if (parameters.hotWaterCircPumpDeaerate !== 'no') {
-        parameters.hotWaterCircPumpDeaerate = parameters.hotWaterCircPumpDeaerate ? 'on' : 'off';
-    }
+    parameters.hotWaterCircPumpDeaerate = onOff(parameters.hotWaterCircPumpDeaerate);
+    parameters.solarPumpDeaerate = onOff(parameters.solarPumpDeaerate);
+    parameters.runDeaerate = onOff(parameters.runDeaerate);
 
-    if (parameters.solarPumpDeaerate !== 'no') {
-        parameters.solarPumpDeaerate = parameters.solarPumpDeaerate ? 'on' : 'off';
-    }
+    values.opStateHeatingString = utils.createHeatingStateString(values, parameters, this._texts);
 
-    if (parameters.runDeaerate !== 'no') {
-        parameters.runDeaerate = parameters.runDeaerate ? 'on' : 'off';
-    }
-
-    // Consider also heating limit
-    let heatingStateString = '';
-    if (
-        parameters.heating_operation_mode === 0 &&
-        parameters.heatingLimit === 1 &&
-        values.temperature_outside_avg >= parameters.thresholdHeatingLimit &&
-        (values.temperature_target_return === parameters.returnTemperatureTargetMin ||
-            (values.temperature_target_return === 20 && values.temperature_outside < 10))
-    ) {
-        if (values.temperature_outside >= 10) {
-            heatingStateString = 'Heizgrenze (Soll ' + parameters.returnTemperatureTargetMin + ' °C)';
-        } else {
-            heatingStateString = 'Frostschutz (Soll 20 °C)';
-        }
-    } else {
-        if (Object.prototype.hasOwnProperty.call(types.heatingState, values.opStateHeating)) {
-            heatingStateString = types.heatingState[values.opStateHeating];
-        } else {
-            heatingStateString = 'unbekannt (' + values.opStateHeating + ')';
-        }
-
-        // Consider heating reduction limit
-        if (values.opStateHeating === 0) {
-            if (parameters.thresholdTemperatureSetBack <= values.temperature_outside) {
-                heatingStateString += ' ' + parameters.deltaHeatingReduction + ' °C';
-            } else {
-                heatingStateString = 'Normal da < ' + parameters.thresholdTemperatureSetBack + ' °C';
-            }
-        }
-    }
-    values.opStateHeatingString = heatingStateString;
-
-    return this.receivy.callback(null, {
+    return {
         values,
         parameters,
-        additional,
-    });
+        additional: {
+            reading_calculated_time_ms: duration,
+        },
+    };
 };
 
-function sendData(client, data) {
-    if (typeof client !== 'undefined' && client !== null) {
-        data.forEach(function (element) {
-            const buffer = Buffer.allocUnsafe(4);
-            buffer.writeInt32BE(element);
-            client.write(buffer);
-        });
-    }
+// Calls back outside of any promise, so that exceptions of the callback stay exceptions of the application
+function callBack(callback, error, data) {
+    process.nextTick(callback, error, data);
 }
 
-Luxtronik.prototype._nextJob = function () {
-    if (this.receivy.jobs.length > 0) {
-        this.receivy.activeCommand = 0;
-        this.dataBuffer = undefined;
-        sendData(this.client, [this.receivy.jobs.shift(), 0]);
-    } else {
-        if (this.client) this.client.end();
-        this.client = null;
-        this.receivy.readingEndTime = Date.now();
-        process.nextTick(this._processData.bind(this));
-    }
+Luxtronik.prototype._enqueue = function (job) {
+    const result = this._lastJob.then(job);
+    this._lastJob = result.catch(() => {});
+    return result;
 };
 
 Luxtronik.prototype._startRead = function (rawdata, callback) {
-    this.receivy = {
-        jobs: [3003, 3004, 3005],
-        activeCommand: 0,
-        readingStartTime: Date.now(),
-        rawdata,
-        callback,
-    };
+    if (this._waitingRead !== null) {
+        // There is already a read waiting for execution. Share its result, instead of letting the queue grow.
+        this._waitingRead.push({ rawdata, callback });
+        return;
+    }
 
-    this.client = net.createConnection(
-        {
-            host: this._host,
-            port: this._port,
+    const readers = [{ rawdata, callback }];
+    this._waitingRead = readers;
+
+    this._enqueue(async () => {
+        if (this._waitingRead === readers) {
+            this._waitingRead = null;
+        }
+        const startTime = Date.now();
+        const data = await client.readAll(this._target);
+        return { data, duration: Date.now() - startTime };
+    }).then(
+        ({ data, duration }) => {
+            for (const reader of readers) {
+                let result;
+                try {
+                    result = this._processData(data, duration, reader.rawdata);
+                } catch (error) {
+                    callBack(reader.callback, error);
+                    continue;
+                }
+                callBack(reader.callback, null, result);
+            }
         },
-        function () {
-            process.nextTick(this._nextJob.bind(this));
-        }.bind(this),
-    );
-
-    this.client.on(
-        'error',
-        function (error) {
-            if (this.client) this.client.end();
-            this.client = null;
-            process.nextTick(
-                function () {
-                    this.receivy.callback(error);
-                }.bind(this),
-            );
-        }.bind(this),
-    );
-
-    this.client.on(
-        'data',
-        function (data) {
-            if (this.dataBuffer === undefined) {
-                this.dataBuffer = data;
-            } else if (this.dataBuffer.length === 4) {
-                this.dataBuffer = Buffer.concat([this.dataBuffer, data]);
+        (error) => {
+            for (const reader of readers) {
+                callBack(reader.callback, error);
             }
-
-            if (data.length > 4 || this.receivy.activeCommand !== 0) {
-                if (this.receivy.activeCommand === 0) {
-                    data = this.dataBuffer;
-                    const commandEcho = data.readInt32BE(0);
-                    let firstReadableDataAddress = 0;
-
-                    if (commandEcho === 3004) {
-                        const status = data.readInt32BE(4);
-                        if (status > 0) {
-                            // Parameter on target changed, restart parameter reading after 5 seconds
-                            if (this.client) this.client.end();
-                            this.client = null;
-                            return process.nextTick(
-                                function () {
-                                    this.receivy.callback(new Error('heatpump busy - state: ' + status));
-                                }.bind(this),
-                            );
-                        } else {
-                            firstReadableDataAddress = 12;
-                        }
-                    } else {
-                        firstReadableDataAddress = 8;
-                    }
-
-                    // Do not proceed if the field for paramCount is missing
-                    if (data.length < firstReadableDataAddress) {
-                        if (this.client) this.client.end();
-                        this.client = null;
-                        return process.nextTick(
-                            function () {
-                                this.receivy.callback(new Error('parameter count missing'));
-                            }.bind(this),
-                        );
-                    }
-                    const paramCount = data.readInt32BE(firstReadableDataAddress - 4);
-                    let dataCount = 0;
-                    if (commandEcho === 3005) {
-                        // 8 Bit values
-                        dataCount = paramCount;
-                    } else {
-                        // 32 Bit values
-                        dataCount = paramCount * 4;
-                    }
-                    const payload = data.slice(firstReadableDataAddress, data.length);
-
-                    this.receivy.activeCommand = commandEcho;
-                    this.receivy[commandEcho] = {
-                        remaining: dataCount - payload.length,
-                        payload,
-                    };
-                } else {
-                    this.receivy[this.receivy.activeCommand] = {
-                        remaining: this.receivy[this.receivy.activeCommand].remaining - data.length,
-                        payload: Buffer.concat([this.receivy[this.receivy.activeCommand].payload, data]),
-                    };
-                }
-
-                if (this.receivy[this.receivy.activeCommand].remaining <= 0) {
-                    process.nextTick(this._nextJob.bind(this));
-                }
-            }
-        }.bind(this),
+        },
     );
-
-    this.client.on('close', function () {});
 };
 
 Luxtronik.prototype._startWrite = function (setParameter, setValue, callback) {
-    this.writeClient = net.createConnection(
-        {
-            host: this._host,
-            port: this._port,
-        },
-        function () {
-            const command = 3002;
-            this.writeResponseBuffer = null;
-            sendData(this.writeClient, [command, setParameter, setValue]);
-        }.bind(this),
-    );
+    // Reads requested from now on have to see the new value
+    this._waitingRead = null;
 
-    this.writeClient.on(
-        'error',
-        function (error) {
-            process.nextTick(function () {
-                callback(error);
-            });
-            if (this.writeClient) this.writeClient.end();
-            this.writeClient = null;
-        }.bind(this),
-    );
-
-    this.writeClient.on(
-        'data',
-        function (data) {
-            if (this.writeResponseBuffer === null) {
-                this.writeResponseBuffer = data;
-            } else {
-                this.writeResponseBuffer = Buffer.concat([this.writeResponseBuffer, data]);
-            }
-            if (this.writeResponseBuffer.length < 8) {
-                return;
-            }
-            data = this.writeResponseBuffer;
-            const commandEcho = data.readInt32BE(0);
-            let next;
-            if (commandEcho !== 3002) {
-                const error = 'Host did not confirm parameter setting';
-                next = function () {
-                    callback(error);
-                };
-            } else {
-                const setParameterEcho = data.readInt32BE(4);
-                next = function () {
-                    callback(null, {
-                        msg: 'write ok',
-                        echo: setParameterEcho,
-                    });
-                };
-            }
-            process.nextTick(next);
-            if (this.writeClient) this.writeClient.end();
-            this.writeClient = null;
-        }.bind(this),
+    this._enqueue(() => client.writeParameter(this._target, setParameter, setValue)).then(
+        (echo) => callBack(callback, null, { msg: 'write ok', echo }),
+        (error) => callBack(callback, error),
     );
 };
 
+const writeParameters = Object.freeze({
+    heating_target_temperature: { parameter: 1, factor: 10, min: -10, max: 10 },
+    warmwater_target_temperature: { parameter: 2, factor: 10, min: 30, max: 65 },
+    heating_operation_mode: { parameter: 3, allowed: [0, 1, 2, 3, 4] },
+    warmwater_operation_mode: { parameter: 4, allowed: [0, 1, 2, 3, 4] },
+    heating_curve_end_point: { parameter: 11, factor: 10, min: 20, max: 70 },
+    heating_curve_parallel_offset: { parameter: 12, factor: 10, min: 5, max: 35 },
+    deltaHeatingReduction: { parameter: 13, factor: 10, min: -15, max: 10 },
+    mk1_curve_end_point: { parameter: 14, factor: 10, min: 20, max: 70 },
+    mk1_curve_parallel_offset: { parameter: 15, factor: 10, min: 5, max: 35 },
+    deltaMk1Reduction: { parameter: 16, factor: 10, min: -15, max: 10 },
+    thermal_desinfection_on_monday: { parameter: 20, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_tuesday: { parameter: 21, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_wednesday: { parameter: 22, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_thursday: { parameter: 23, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_friday: { parameter: 24, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_saturday: { parameter: 25, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_on_sunday: { parameter: 26, isSwitch: true, allowed: [0, 1] },
+    thermal_desinfection_continuous_operation: { parameter: 27, isSwitch: true, allowed: [0, 1] },
+    hotwater_temperature_hysteresis: { parameter: 74, factor: 10 },
+    return_temperature_hysteresis: { parameter: 88, factor: 10 },
+    temperature_ZWE_possible: { parameter: 90, factor: 10, min: -20, max: 20 },
+    heating_temperature_outside_2nd_compressor: { parameter: 95, factor: 10, min: -20, max: 30 },
+    hotwater_temperature_forerun_2nd_compressor: { parameter: 96, factor: 10, min: 10, max: 70 },
+    temperature_hot_water_target: { parameter: 105, factor: 10 },
+    cooling_operation_mode: { parameter: 108, isSwitch: true },
+    cooling_release_temp: { parameter: 110, factor: 10 },
+    cooling_inlet_temp: { parameter: 132, factor: 10 },
+    mk2_curve_end_point: { parameter: 141, factor: 10, min: 20, max: 70 },
+    mk2_curve_parallel_offset: { parameter: 142, factor: 10, min: 5, max: 35 },
+    deltaMk2Reduction: { parameter: 143, factor: 10, min: -15, max: 10 },
+    temperature_supply_limit: { parameter: 149, factor: 10, min: 35, max: 75 },
+    runDeaerate: { parameter: 158, isSwitch: true },
+    hotWaterCircPumpDeaerate: { parameter: 684, isSwitch: true },
+    solarPumpDeaerate: { parameter: 688, isSwitch: true },
+    mk3_curve_end_point: { parameter: 774, factor: 10, min: 20, max: 70 },
+    mk3_curve_parallel_offset: { parameter: 775, factor: 10, min: 5, max: 35 },
+    deltaMk3Reduction: { parameter: 776, factor: 10, min: -15, max: 10 },
+    cooling_start: { parameter: 850 },
+    cooling_stop: { parameter: 851 },
+    heating_system_circ_pump_voltage_nominal: { parameter: 867, factor: 100 },
+    heating_system_circ_pump_voltage_minimal: { parameter: 868, factor: 100 },
+});
+
 Luxtronik.prototype._handleWriteCommand = function (parameterName, realValue, callback) {
-    const writeParameters = Object.freeze({
-        heating_target_temperature: {
-            setParameter: 1,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, -10, 10)),
-        },
-        warmwater_target_temperature: {
-            setParameter: 2,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 30, 65)),
-        },
-        heating_operation_mode: {
-            setParameter: utils.isValidOperationMode(realValue) ? 3 : undefined,
-            setValue: realValue,
-        },
-        warmwater_operation_mode: {
-            setParameter: utils.isValidOperationMode(realValue) ? 4 : undefined,
-            setValue: realValue,
-        },
-        heating_curve_end_point: {
-            setParameter: 11,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 20, 70)),
-        },
-        heating_curve_parallel_offset: {
-            setParameter: 12,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 5, 35)),
-        },
-        deltaHeatingReduction: {
-            setParameter: 13,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, -15, 10)),
-        },
-        mk1_curve_end_point: {
-            setParameter: 14,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 20, 70)),
-        },
-        mk1_curve_parallel_offset: {
-            setParameter: 15,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 5, 35)),
-        },
-        deltaMk1Reduction: {
-            setParameter: 16,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, -15, 10)),
-        },
-        hotwater_temperature_hysteresis: {
-            setParameter: 74,
-            setValue: utils.value2LuxtronikSetTemperatureValue(realValue),
-        },
-        return_temperature_hysteresis: {
-            setParameter: 88,
-            setValue: utils.value2LuxtronikSetTemperatureValue(realValue),
-        },
-        heating_temperature_outside_2nd_compressor: {
-            setParameter: 95,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, -20, 30)),
-        },
-        hotwater_temperature_forerun_2nd_compressor: {
-            setParameter: 96,
-            setValue: utils.value2LuxtronikSetTemperatureValue(utils.limitRange(realValue, 10, 70)),
-        },
-        temperature_hot_water_target: {
-            setParameter: 105,
-            setValue: utils.value2LuxtronikSetTemperatureValue(realValue),
-        },
-        cooling_operation_mode: {
-            setParameter: 108,
-            setValue: realValue,
-        },
-        cooling_release_temp: {
-            setParameter: 110,
-            setValue: utils.value2LuxtronikSetTemperatureValue(realValue),
-        },
-        cooling_inlet_temp: {
-            setParameter: 132,
-            setValue: utils.value2LuxtronikSetTemperatureValue(realValue),
-        },
-        runDeaerate: {
-            setParameter: 158,
-            setValue: realValue,
-        },
-        hotWaterCircPumpDeaerate: {
-            setParameter: 684,
-            setValue: realValue,
-        },
-        solarPumpDeaerate: {
-            setParameter: 688,
-            setValue: realValue,
-        },
-        cooling_start: {
-            setParameter: 850,
-            setValue: realValue,
-        },
-        cooling_stop: {
-            setParameter: 851,
-            setValue: realValue,
-        },
-        heating_system_circ_pump_voltage_nominal: {
-            setParameter: 867,
-            setValue: utils.value2LuxtronikSetHundrethValue(realValue),
-        },
-        heating_system_circ_pump_voltage_minimal: {
-            setParameter: 868,
-            setValue: utils.value2LuxtronikSetHundrethValue(realValue),
-        },
-        wrongName: {
-            //setParameter: undefined,
-        },
-    });
-
-    const set = Object.prototype.hasOwnProperty.call(writeParameters, parameterName) ? writeParameters[parameterName] : writeParameters.wrongName;
-
-    if (typeof set.setParameter !== 'undefined') {
-        const setParameter = set.setParameter;
-        const setValue = set.setValue;
-        this._startWrite(setParameter, setValue, callback);
-    } else {
-        const error = 'Wrong data';
-        process.nextTick(function () {
-            callback(error);
-        });
+    const definition = utils.lookup(writeParameters, parameterName);
+    if (definition === undefined) {
+        return callBack(callback, new Error('Wrong data: unknown parameter ' + parameterName));
     }
+
+    const { parameter, factor = 1, min = -Infinity, max = Infinity, allowed, isSwitch } = definition;
+    const value = utils.toNumber(isSwitch && typeof realValue === 'boolean' ? Number(realValue) : realValue);
+    if (value === undefined || (allowed && !allowed.includes(value))) {
+        return callBack(callback, new Error('Wrong data: invalid value for ' + parameterName));
+    }
+    this._writeInteger(parameter, Math.min(Math.max(value, min), max) * factor, callback);
+};
+
+Luxtronik.prototype._writeInteger = function (parameter, value, callback) {
+    const rounded = Math.round(value);
+    if (!utils.isInt32(parameter) || parameter < 0 || !utils.isInt32(rounded)) {
+        return callBack(callback, new Error('Wrong data: parameter or value out of range'));
+    }
+    this._startWrite(parameter, rounded, callback);
 };
 
 Luxtronik.prototype.read = function (rawdata, callback) {
@@ -794,23 +598,15 @@ Luxtronik.prototype.readRaw = function (callback) {
     this._startRead(true, callback);
 };
 
-Luxtronik.prototype.write = function (parameterName, realValue, callback) {
-    if (typeof callback === 'undefined') {
-        callback = function () {};
-    }
+Luxtronik.prototype.write = function (parameterName, realValue, callback = function () {}) {
     this._handleWriteCommand(parameterName, realValue, callback);
 };
 
-Luxtronik.prototype.writeRaw = function (parameterNumber, rawValue, callback) {
-    if (typeof callback === 'undefined') {
-        callback = function () {};
+Luxtronik.prototype.writeRaw = function (parameterNumber, rawValue, callback = function () {}) {
+    if (typeof parameterNumber !== 'number' || typeof rawValue !== 'number') {
+        return callBack(callback, new Error('RAW write operation requires parameter and value as number!'));
     }
-
-    if (typeof parameterNumber === 'number' && typeof rawValue === 'number') {
-        this._startWrite(parameterNumber, rawValue, callback);
-    } else {
-        return callback(new Error('RAW write operation requires parameter and value as number!'));
-    }
+    this._writeInteger(parameterNumber, rawValue, callback);
 };
 
 const createConnection = function (host, port, options) {
@@ -818,3 +614,4 @@ const createConnection = function (host, port, options) {
 };
 
 module.exports.createConnection = createConnection;
+module.exports.writableParameters = Object.freeze(Object.keys(writeParameters));
